@@ -17,6 +17,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const agy = config.agyPath ? config.agyPath : await ctx.subprocess.resolveExecutable('agy').catch(() => undefined)
   if (agy === undefined) throw new Error('dsh-agy: agy CLI is not available')
   const adapter = new CodeAgentsAdapter(ctx, { agy })
+  void adapter.listModels('dsh-agy')
   const dispose = ctx.llm.registerAdapter([...PROVIDER_IDS], adapter)
   await registerUsageRoute(ctx, agy)
   ctx.on('agent/disposed', async ({ agent }) => { await adapter.disposeAgent(agent.id as string) })

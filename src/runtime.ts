@@ -300,12 +300,14 @@ export class CodeAgentsAdapter extends LlmAdapter {
     if (backend === undefined || executable === undefined) return []
     const cached = this.#modelCache.get(provider)
     if (cached?.value !== undefined && cached.expiresAt > Date.now()) return cached.value
-    if (cached?.pending !== undefined) return cached.value ?? []
+    if (cached?.pending !== undefined) return cached.value ?? this.#fallbackModels(provider)
     const pending = this.#loadModels(provider, backend, executable)
     this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, pending })
     void pending.then(value => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value }) }, () => { this.#modelCache.delete(provider) })
-    return cached?.value ?? []
+    return cached?.value ?? this.#fallbackModels(provider)
   }
+
+  #fallbackModels(provider: string): readonly LlmModelInfo[] { return [{ provider, id: 'default', name: 'Antigravity default', inputModalities: ['text'] }] }
 
   async #loadModels(provider: string, backend: Backend, executable: string): Promise<readonly LlmModelInfo[]> {
     if (backend === 'agy') {
