@@ -9,5 +9,5 @@
         plugins:
           - id: agy-agent-route
             name: '@sophiadata-ai/dsh-agy/route'
-    - id: llm-codex
+    - id: llm-agy
       name: '@sophiadata-ai/dsh-agy'
