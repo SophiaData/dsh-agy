@@ -2,12 +2,12 @@
     - id: preset-agy
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: codex
+        id: agy
         name: Antigravity
         description: Use the local Antigravity CLI as the complete agent runtime inside DSH.
         order: 20
         plugins:
           - id: agy-agent-route
-            name: '@sophiadata-ai/dsh-codex/route'
+            name: '@sophiadata-ai/dsh-agy/route'
     - id: llm-codex
-      name: '@sophiadata-ai/dsh-codex'
+      name: '@sophiadata-ai/dsh-agy'
