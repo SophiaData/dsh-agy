@@ -19,6 +19,8 @@ const NO_RETRY: ResolvedRetryPolicy = Object.freeze({ mode: 'normal', maxRetries
 interface SessionState {
   backend: Backend
   cwd: string
+  model: string
+  effort?: string
   session: BackendSession
   queue: Promise<void>
 }
@@ -54,7 +56,14 @@ function tokenUsage(value: unknown): TokenUsage | undefined {
   return { inputTokens: inputTokens ?? 0, outputTokens: outputTokens ?? 0 }
 }
 
-function runtimeArgs(_backend: Backend): string[] { return ['--input-format', 'stream-json', '--output-format', 'stream-json'] }
+const AGY_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+function runtimeArgs(_backend: Backend, model: string, effort: string | undefined): string[] {
+  return [
+    '--input-format', 'stream-json', '--output-format', 'stream-json',
+    ...(model !== 'default' ? ['--model', model] : []),
+    ...(effort !== undefined && AGY_EFFORTS.includes(effort as typeof AGY_EFFORTS[number]) ? ['--effort', effort] : []),
+  ]
+}
 
 class BackendSession {
   readonly #backend: Backend
@@ -75,12 +84,12 @@ class BackendSession {
   #observed: ObservedBlock[] = []
   #usage: TokenUsage | undefined
 
-  constructor(ctx: Context, backend: Backend, agent: Agent, cwd: string, executable: string, onExit: () => void) {
+  constructor(ctx: Context, backend: Backend, agent: Agent, cwd: string, executable: string, model: string, effort: string | undefined, onExit: () => void) {
     this.#backend = backend
     this.#agent = agent
     this.#cwd = cwd
     this.#approval = ctx.approval
-    this.#process = new JsonLineProcess(ctx.subprocess, [executable, ...runtimeArgs(backend)], cwd)
+    this.#process = new JsonLineProcess(ctx.subprocess, [executable, ...runtimeArgs(backend, model, effort)], cwd)
     this.#process.onInbound(message => {
       if (message.method === 'agy/event' && isRecord(message.params) && message.params.event === 'init') this.#agyInit = message.params
     })
@@ -317,7 +326,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
         const [rawId, ...name] = line.split(/\s{2,}/)
         const id = rawId?.trim()
         if (!id) return []
-        return [{ provider, id, name: name.join('  ').trim() || id, inputModalities: ['text'] as const }]
+        return [{ provider, id, name: name.join('  ').trim() || id, inputModalities: ['text'] as const, reasoning: { efforts: AGY_EFFORTS.map(effort => ({ id: effort, name: effort })) } } as LlmModelInfo]
       })
     }
     return []
@@ -361,15 +370,20 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const cwd = this.#cwd(agent)
     const key = String(agent.id)
     let state = this.#agents.get(key)
-    if (state === undefined || state.backend !== backend || state.cwd !== cwd) {
+    const model = options.model || 'default'
+    const effort = options.reasoningEffort
+    if (state === undefined || state.backend !== backend || state.cwd !== cwd || state.model !== model || state.effort !== effort) {
       if (state !== undefined) await state.session.close().catch(() => undefined)
       const executable = this.#executables[backend]
       if (executable === undefined) throw new Error(`code-agents: ${backend} CLI is not available`)
-      let session!: BackendSession
-       session = new BackendSession(this.#ctx, backend, agent, cwd, executable, () => { if (this.#agents.get(key)?.session === session) this.#agents.delete(key) })
-      state = { backend, cwd, session, queue: Promise.resolve() }
-      this.#agents.set(key, state)
+       let session!: BackendSession
+        session = new BackendSession(this.#ctx, backend, agent, cwd, executable, model, effort, () => { if (this.#agents.get(key)?.session === session) this.#agents.delete(key) })
+        state = effort === undefined
+          ? { backend, cwd, model, session, queue: Promise.resolve() }
+          : { backend, cwd, model, effort, session, queue: Promise.resolve() }
+        this.#agents.set(key, state)
     }
+    if (state === undefined) throw new Error('code-agents: session state was not initialized')
     const session = state.session
     let release!: () => void
     const previous = state.queue
