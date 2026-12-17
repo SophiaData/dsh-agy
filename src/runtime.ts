@@ -301,10 +301,11 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const cached = this.#modelCache.get(provider)
     if (cached?.value !== undefined && cached.expiresAt > Date.now()) return cached.value
     if (cached?.pending !== undefined) return cached.value ?? this.#fallbackModels(provider)
+    const fallback = this.#fallbackModels(provider)
     const pending = this.#loadModels(provider, backend, executable)
-    this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, pending })
-    void pending.then(value => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value }) }, () => { this.#modelCache.delete(provider) })
-    return cached?.value ?? this.#fallbackModels(provider)
+    this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback, pending })
+    void pending.then(value => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: value.length === 0 ? fallback : value }) }, () => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback }) })
+    return fallback
   }
 
   #fallbackModels(provider: string): readonly LlmModelInfo[] { return [{ provider, id: 'default', name: 'Antigravity default', inputModalities: ['text'] }] }
