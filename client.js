@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@sophiadata-ai/dsh-agy/client',
+  id: '@sophiadata-ai/dsh-agy',
   factory(require) {
     const React = require('react')
     const h = React.createElement
