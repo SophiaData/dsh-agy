@@ -32,11 +32,11 @@ export async function runProbe(
     const outcome = await Promise.race([
       handle.done,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('code-agents probe timed out')), timeoutMs)
+        timer = setTimeout(() => reject(new Error('dsh-agy: probe timed out')), timeoutMs)
         timer.unref?.()
       }),
     ])
-    if (outcome.exitCode !== 0) throw new Error(`code-agents probe exited (${outcome.exitCode ?? outcome.signal ?? 'unknown'})`)
+    if (outcome.exitCode !== 0) throw new Error(`dsh-agy: probe exited (${outcome.exitCode ?? outcome.signal ?? 'unknown'})`)
     return {
       stdout: handle.collected.stdout?.readFrom(0).text ?? '',
       stderr: handle.collected.stderr?.readFrom(0).text ?? '',

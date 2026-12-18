@@ -2,7 +2,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, ResolvedRetryPolicy, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
@@ -38,8 +37,8 @@ function textOf(value: unknown): string | undefined {
   return undefined
 }
 function newestPrompt(messages: GenerateOptions['messages']): string {
-  const message = [...messages].reverse().find(item => item.role === 'user')
-  if (message === undefined) throw new Error('code-agents: no direct user prompt')
+  const message = [...messages].reverse().find(item => item.role === 'user' && (!isRecord(item.source) || item.source.kind === 'user'))
+  if (message === undefined) throw new Error('dsh-agy: no direct user prompt')
   return message.content.filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text').map(block => block.text).join('\n').trim()
 }
 function asString(value: unknown): string | undefined { return typeof value === 'string' ? value : undefined }
@@ -71,16 +70,12 @@ class BackendSession {
   readonly #agent: Agent
   readonly #approval: { request(req: { agent: Agent; toolName: string; reason?: string; signal?: AbortSignal }): Promise<ApprovalOutcome> }
   readonly #process: JsonLineProcess
-  #threadId?: string
-  #turnId: string | undefined
   #sessionId?: string
   #started = false
   #nextTextBlock = 0
   #completion: { resolve: () => void; reject: (error: Error) => void } | undefined
-  #terminalOutcome: { failed: boolean } | undefined
   #agyInit: unknown
-  #blockIndex = 0
-  #toolBlocks = new Map<string, { index: number; name: string; args: string }>()
+  #exitError: Error | undefined
   #observed: ObservedBlock[] = []
   #usage: TokenUsage | undefined
 
@@ -93,7 +88,11 @@ class BackendSession {
     this.#process.onInbound(message => {
       if (message.method === 'agy/event' && isRecord(message.params) && message.params.event === 'init') this.#agyInit = message.params
     })
-    this.#process.onExit(() => { this.#completion?.reject(new Error('code-agents process exited')); onExit() })
+    this.#process.onExit(error => {
+      this.#exitError = error
+      this.#completion?.reject(error)
+      onExit()
+    })
   }
 
   async start(): Promise<void> {
@@ -109,13 +108,23 @@ class BackendSession {
 
   async #waitForAgyInit(): Promise<unknown> {
     if (this.#agyInit !== undefined) return this.#agyInit
+    if (this.#exitError !== undefined) throw this.#exitError
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { off(); reject(new Error('agy init timed out')) }, 20_000)
+      const finish = (error?: Error, init?: unknown) => {
+        clearTimeout(timer)
+        off()
+        exitOff()
+        if (error === undefined) resolve(init)
+        else reject(error)
+      }
+      const timer = setTimeout(() => finish(this.#exitError ?? new Error('dsh-agy: init timed out')), 20_000)
       timer.unref?.()
       const off = this.#process.onInbound(message => {
         if (message.method !== 'agy/event' || !isRecord(message.params) || message.params.event !== 'init') return
-        clearTimeout(timer); off(); resolve(message.params)
+        finish(undefined, message.params)
       })
+      const exitOff = this.#process.onExit(error => finish(error))
+      if (this.#exitError !== undefined) finish(this.#exitError)
     })
   }
 
@@ -125,7 +134,6 @@ class BackendSession {
     const chunks: string[] = []
     this.#observed = []
     this.#usage = undefined
-    this.#toolBlocks.clear()
     const unsubscribe = this.#process.onInbound(message => this.#handleInbound(message, chunks))
     const abort = () => { void this.#interrupt() }
     signal?.addEventListener('abort', abort, { once: true })
@@ -143,9 +151,12 @@ class BackendSession {
           yield { type: 'reasoning-delta', index, text: block.text }
           yield { type: 'block-end', index, block: { type: 'reasoning', text: block.text } }
         } else {
-          yield { type: 'block-start', index, blockType: 'tool-call' }
-          yield { type: 'tool-call-delta', index, id: ToolCallId(block.id), name: block.name, argumentsDelta: block.arguments }
-          yield { type: 'block-end', index, block: { type: 'tool-call', id: ToolCallId(block.id), name: block.name, arguments: block.arguments } }
+          const heading = `[Antigravity tool progress: ${block.name} (${block.id})]\n`
+          const text = heading + block.arguments
+          yield { type: 'block-start', index, blockType: 'reasoning' }
+          yield { type: 'reasoning-delta', index, text: heading }
+          yield { type: 'reasoning-delta', index, text: block.arguments }
+          yield { type: 'block-end', index, block: { type: 'reasoning', text } }
         }
       }
       if (text.length > 0) {
@@ -159,20 +170,12 @@ class BackendSession {
     } finally {
       signal?.removeEventListener('abort', abort)
       this.#completion = undefined
-      this.#terminalOutcome = undefined
-      this.#turnId = undefined
       unsubscribe()
     }
   }
 
-  #takeTerminalOutcome(): { failed: boolean } | undefined {
-    const value = this.#terminalOutcome
-    this.#terminalOutcome = undefined
-    return value
-  }
-
   async close(): Promise<void> {
-    this.#completion?.reject(new Error('code-agents session closed'))
+    this.#completion?.reject(new Error('dsh-agy: session closed'))
     await this.#process.close()
   }
 
@@ -180,10 +183,6 @@ class BackendSession {
     try {
       await this.#process.close()
     } catch { /* cancellation is best effort; the owning signal remains authoritative */ }
-  }
-
-  async #requestWithAbort(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown> {
-    return this.#raceSignal(this.#process.request(method, params), signal)
   }
 
   async #raceSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
@@ -198,7 +197,14 @@ class BackendSession {
 
   #agyCompletion(chunks: string[]): Promise<void> {
     return new Promise((resolve, reject) => {
-      const off = this.#process.onInbound(message => {
+      let off = () => {}
+      const finish = (error?: Error) => {
+        this.#completion = undefined
+        off()
+        if (error === undefined) resolve()
+        else reject(error)
+      }
+      off = this.#process.onInbound(message => {
         if (message.method !== 'agy/event' || !isRecord(message.params)) return
         const event = message.params
         if (event.event === 'step_update' && isRecord(event.step_update)) {
@@ -217,39 +223,14 @@ class BackendSession {
           if (usage !== undefined) this.#usage = usage
         }
         if (event.event !== 'result' || !isRecord(event.result)) return
-        off()
-        if (event.result.status === 'SUCCESS') resolve()
-        else reject(new Error(typeof event.result.error === 'string' ? event.result.error : 'agy turn failed'))
+        if (event.result.status === 'SUCCESS') finish()
+        else finish(new Error(typeof event.result.error === 'string' ? event.result.error : 'agy turn failed'))
       })
+      this.#completion = { resolve: () => finish(), reject: (error: Error) => finish(error) }
     })
   }
 
   #handleInbound(message: RpcInbound, chunks: string[]): void {
-    if (message.method === 'turn/completed' || message.method === 'turn/failed') {
-      const failed = message.method === 'turn/failed' || (isRecord(message.params) && isRecord(message.params.turn) && message.params.turn.status === 'failed')
-      this.#terminalOutcome = { failed }
-      if (failed) this.#completion?.reject(new Error('code-agents turn failed'))
-      else this.#completion?.resolve()
-      return
-    }
-    if (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta' || message.method === 'item/plan/delta') {
-      const text = textOf(message.params)
-      if (text !== undefined) this.#observed.push({ type: 'reasoning', text })
-      return
-    }
-    if (message.method === 'item/commandExecution/outputDelta' || message.method === 'item/fileChange/outputDelta' || message.method === 'item/mcpToolCall/progress') {
-      const params = isRecord(message.params) ? message.params : {}
-      const id = asString(params.itemId) ?? `tool:${this.#observed.length}`
-      const name = message.method.includes('commandExecution') ? 'command' : message.method.includes('fileChange') ? 'file-change' : 'mcp-tool'
-      const text = textOf(params) ?? asString(params.message) ?? ''
-      this.#observed.push({ type: 'tool', id, name, arguments: text })
-      return
-    }
-    if (message.method === 'account/rateLimits/updated') {
-      const usage = tokenUsage(message.params)
-      if (usage !== undefined) this.#usage = usage
-      return
-    }
     if (message.method === 'session/update') {
       const params = isRecord(message.params) ? message.params : {}
       const update = isRecord(params.update) ? params.update : params
@@ -269,32 +250,9 @@ class BackendSession {
         }).catch(() => { this.#process.respond(message.id!, { outcome: { outcome: 'cancelled' } }) })
         return
       }
-      if (message.method === 'item/commandExecution/requestApproval' || message.method === 'item/fileChange/requestApproval') {
-        const params = isRecord(message.params) ? message.params : {}
-        const toolName = message.method.includes('fileChange') ? 'Codex file change' : 'Codex command'
-        const reason = textOf(params.command) ?? textOf(params.reason)
-        void this.#approval.request({ agent: this.#agent, toolName, ...(reason === undefined ? {} : { reason }) }).then(outcome => {
-          this.#process.respond(message.id!, { decision: outcome === 'allowed-once' ? 'accept' : 'decline' })
-        }).catch(() => { this.#process.respond(message.id!, { decision: 'decline' }) })
-        return
-      }
       this.#process.respondError(message.id, -32601, `Unsupported upstream request: ${message.method}`)
       return
     }
-    if (message.method.includes('agentMessage') || message.method.includes('agent_message') || message.method === 'item/agentMessage/delta') {
-      const text = textOf(message.params)
-      if (text !== undefined) chunks.push(text)
-    }
-  }
-
-  #extractId(value: unknown, key: string): string {
-    if (!isRecord(value)) throw new Error(`code-agents: ${key} creation returned no id`)
-    const candidate = value[key]
-    if (isRecord(candidate) && typeof candidate.id === 'string') return candidate.id
-    if (typeof value[`${key}Id`] === 'string') return value[`${key}Id`] as string
-    if (typeof value.id === 'string') return value.id
-    if (typeof value.sessionId === 'string') return value.sessionId
-    throw new Error(`code-agents: ${key} creation returned no id`)
   }
 }
 
@@ -305,7 +263,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
   readonly #modelCache = new Map<string, { expiresAt: number; value?: readonly LlmModelInfo[]; pending?: Promise<readonly LlmModelInfo[]> }>()
   constructor(ctx: Context, executables: Partial<Record<Backend, string>>) { super(); this.#ctx = ctx; this.#executables = executables }
 
-  providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: provider === 'dsh-codex' ? 'Codex CLI' : 'Antigravity CLI' } }
+  providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: 'Antigravity CLI' } }
   providerRetryPolicy(): ResolvedRetryPolicy { return NO_RETRY }
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     const backend = backendFor(provider)
@@ -315,7 +273,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     if (cached?.pending !== undefined) return cached.pending
     if (cached?.value !== undefined && cached.expiresAt > Date.now()) return cached.value
     const fallback = this.#fallbackModels(provider)
-    const pending = this.#loadModels(provider, backend, executable).then(value => {
+    const pending = this.#loadModels(provider, executable).then(value => {
       const loaded = [fallback[0]!, ...value.filter(entry => entry.id !== 'default')]
       this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: loaded })
       return loaded
@@ -329,36 +287,14 @@ export class CodeAgentsAdapter extends LlmAdapter {
 
   #fallbackModels(provider: string): readonly LlmModelInfo[] { return [{ provider, id: 'default', name: 'Antigravity default', inputModalities: ['text'] }] }
 
-  async #loadModels(provider: string, backend: Backend, executable: string): Promise<readonly LlmModelInfo[]> {
-    if (backend === 'agy') {
-      const result = await runProbe(this.#ctx.subprocess, [executable, 'models'], this.#cwdForProbe())
-      return result.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
-        const [rawId, ...name] = line.split(/\s{2,}/)
-        const id = rawId?.trim()
-        if (!id) return []
-        return [{ provider, id, name: name.join('  ').trim() || id, inputModalities: ['text'] as const, reasoning: { efforts: AGY_EFFORTS.map(effort => ({ id: effort, name: effort })) } } as LlmModelInfo]
-      })
-    }
-    return []
-    /* unreachable for the agy-only adapter
-    const appServer = new JsonLineProcess(this.#ctx.subprocess, [executable, 'app-server'], this.#cwdForProbe())
-    try {
-      await appServer.start()
-      await appServer.request('initialize', { clientInfo: { name: 'dsh-code-agents', version: '0.1.0' }, capabilities: { experimentalApi: true } })
-      appServer.notify('initialized', {})
-      const result = await appServer.request('model/list', { limit: 100, includeHidden: false })
-      const data = isRecord(result) && Array.isArray(result.data) ? result.data : []
-      return data.filter(isRecord).flatMap(source => {
-        const id = asString(source.model) ?? asString(source.id)
-        if (id === undefined || source.hidden === true) return []
-        const efforts = Array.isArray(source.supportedReasoningEfforts) ? source.supportedReasoningEfforts.filter(isRecord).flatMap(effort => {
-          const effortId = asString(effort.reasoningEffort)
-          return effortId === undefined ? [] : [{ id: effortId, name: effortId, description: asString(effort.description) }]
-        }) : []
-        return [{ provider, id, name: asString(source.displayName) ?? id, description: asString(source.description), inputModalities: Array.isArray(source.inputModalities) ? source.inputModalities.filter((x): x is 'text' | 'image' => x === 'text' || x === 'image') : ['text'], ...(efforts.length === 0 ? {} : { reasoning: { efforts, defaultEffort: asString(source.defaultReasoningEffort) } }) } as LlmModelInfo]
-      })
-    } finally { await appServer.close().catch(() => undefined) }
-    */
+  async #loadModels(provider: string, executable: string): Promise<readonly LlmModelInfo[]> {
+    const result = await runProbe(this.#ctx.subprocess, [executable, 'models'], this.#cwdForProbe())
+    return result.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
+      const [rawId, ...name] = line.split(/\s{2,}/)
+      const id = rawId?.trim()
+      if (!id) return []
+      return [{ provider, id, name: name.join('  ').trim() || id, inputModalities: ['text'] as const, reasoning: { efforts: AGY_EFFORTS.map(effort => ({ id: effort, name: effort })) } } as LlmModelInfo]
+    })
   }
 
   #cwdForProbe(): string { return process.cwd() }
@@ -374,9 +310,9 @@ export class CodeAgentsAdapter extends LlmAdapter {
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const backend = backendFor(options.provider)
-    if (backend === undefined) throw new Error(`code-agents: unsupported provider ${options.provider}`)
+    if (backend === undefined) throw new Error(`dsh-agy: unsupported provider ${options.provider}`)
     const agent = this.#ctx.agents.currentInitiator() ?? (options.sessionId === undefined ? undefined : this.#ctx.agents.get(options.sessionId))
-    if (agent === undefined) throw new Error('code-agents: model request has no owning agent')
+    if (agent === undefined) throw new Error('dsh-agy: model request has no owning agent')
     const cwd = this.#cwd(agent)
     const key = String(agent.id)
     let state = this.#agents.get(key)
@@ -385,7 +321,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     if (state === undefined || state.backend !== backend || state.cwd !== cwd || state.model !== model || state.effort !== effort) {
       if (state !== undefined) await state.session.close().catch(() => undefined)
       const executable = this.#executables[backend]
-      if (executable === undefined) throw new Error(`code-agents: ${backend} CLI is not available`)
+      if (executable === undefined) throw new Error(`dsh-agy: ${backend} CLI is not available`)
        let session!: BackendSession
         session = new BackendSession(this.#ctx, backend, agent, cwd, executable, model, effort, () => { if (this.#agents.get(key)?.session === session) this.#agents.delete(key) })
         state = effort === undefined
@@ -393,7 +329,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
           : { backend, cwd, model, effort, session, queue: Promise.resolve() }
         this.#agents.set(key, state)
     }
-    if (state === undefined) throw new Error('code-agents: session state was not initialized')
+    if (state === undefined) throw new Error('dsh-agy: session state was not initialized')
     const session = state.session
     let release!: () => void
     const previous = state.queue
