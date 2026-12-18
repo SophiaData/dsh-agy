@@ -18,9 +18,10 @@ window.__ModuleLoader__.load({
       )
     }
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sidebarRightTabs'],
       apply(ctx) {
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({ name: 'conversation.composer.dock', id: 'dsh-agy-native-cli', order: 10 }, NativeCliPanel))
+        ctx.effect(() => ctx.sidebarRightTabs.register({ id: 'dsh-agy-native-cli', kind: 'dsh-agy-native-cli', priority: 'extension', title: () => 'Antigravity CLI' }), 'dsh-agy: native CLI tab')
+        ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({ name: 'sidebar.right.pane.tab', key: 'dsh-agy-native-cli' }, NativeCliPanel))
       },
     }
   },
