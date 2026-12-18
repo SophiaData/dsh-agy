@@ -312,13 +312,19 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const executable = backend === undefined ? undefined : this.#executables[backend]
     if (backend === undefined || executable === undefined) return []
     const cached = this.#modelCache.get(provider)
+    if (cached?.pending !== undefined) return cached.pending
     if (cached?.value !== undefined && cached.expiresAt > Date.now()) return cached.value
-    if (cached?.pending !== undefined) return cached.value ?? this.#fallbackModels(provider)
     const fallback = this.#fallbackModels(provider)
-    const pending = this.#loadModels(provider, backend, executable)
+    const pending = this.#loadModels(provider, backend, executable).then(value => {
+      const loaded = [fallback[0]!, ...value.filter(entry => entry.id !== 'default')]
+      this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: loaded })
+      return loaded
+    }, () => {
+      this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback })
+      return fallback
+    })
     this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback, pending })
-    void pending.then(value => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: [fallback[0]!, ...value.filter(entry => entry.id !== 'default')] }) }, () => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback }) })
-    return fallback
+    return pending
   }
 
   #fallbackModels(provider: string): readonly LlmModelInfo[] { return [{ provider, id: 'default', name: 'Antigravity default', inputModalities: ['text'] }] }
