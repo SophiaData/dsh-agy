@@ -14,14 +14,17 @@ Native Antigravity CLI main-agent preset for DeepSeek Harness.
 - Renders Antigravity native tool activity as folded progress in independent `reasoning` blocks using `[Antigravity tool progress: <name> (<id>)]` headings; it never emits executable `tool-call` blocks to DSH.
 - Passes Antigravity permission requests through DSH approval.
 - Exposes abnormal process exits with `exitCode`, `signal`, and the collected stderr tail.
+- Periodically checks for newer stable compatible releases through the DSH plugin manager and installs them with the host's rollback-capable update and HMR flow when no model request is active.
 
 ## Known limitations
 
 - The current `agy 1.6.0` `stream-json` input accepts only `text` content blocks. Image and other multimodal inputs are not forwarded yet.
+- Automatic online updates take effect only after a version that contains this updater has been started once. One restart is still required to activate that first version; later releases update through DSH's plugin manager without restarting DSH.
 
 ## Configuration
 
 - `agyPath` (optional string, default `""`): path to the `agy` executable. When empty, the plugin resolves `agy` from the host subprocess PATH.
+- `autoUpdate` (optional boolean, default `true`): periodically check for a newer stable compatible release and install it through DSH's `pluginManager` service. Requires the host's profile HMR service; otherwise it does nothing.
 
 The provider is `dsh-agy` and the preset is `agy`.
 

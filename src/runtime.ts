@@ -260,12 +260,45 @@ class BackendSession {
   }
 }
 
+interface UpdateWaiter {
+  resolve: () => void
+  reject: (error: Error) => void
+  signal?: AbortSignal
+  abort?: () => void
+}
+
+interface AdapterCoordinator {
+  current?: CodeAgentsAdapter | undefined
+  updating: boolean
+  waiters: Set<UpdateWaiter>
+}
+
+const COORDINATOR_KEY = Symbol.for('@sophiadata-ai/dsh-agy.adapter-coordinator')
+
+function coordinator(): AdapterCoordinator {
+  const holder = globalThis as Record<symbol, AdapterCoordinator | undefined>
+  return holder[COORDINATOR_KEY] ??= { updating: false, waiters: new Set() }
+}
+
+function notifyUpdateWaiters(shared: AdapterCoordinator): void {
+  for (const waiter of [...shared.waiters]) waiter.resolve()
+}
+
 export class CodeAgentsAdapter extends LlmAdapter {
   readonly #ctx: Context
   readonly #executables: Partial<Record<Backend, string>>
   readonly #agents = new Map<string, SessionState>()
   readonly #modelCache = new Map<string, { expiresAt: number; value?: readonly LlmModelInfo[]; pending?: Promise<readonly LlmModelInfo[]> }>()
-  constructor(ctx: Context, executables: Partial<Record<Backend, string>>) { super(); this.#ctx = ctx; this.#executables = executables }
+  #activeRequests = 0
+  #closed = false
+  constructor(ctx: Context, executables: Partial<Record<Backend, string>>) {
+    super()
+    this.#ctx = ctx
+    this.#executables = executables
+    const shared = coordinator()
+    shared.current = this
+    notifyUpdateWaiters(shared)
+  }
 
   providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: 'Antigravity CLI' } }
   providerRetryPolicy(): ResolvedRetryPolicy { return NO_RETRY }
@@ -313,7 +346,66 @@ export class CodeAgentsAdapter extends LlmAdapter {
     return { model: await this.resolveModel(provider, model), stream: options => this.stream(options) }
   }
 
+  isIdle(): boolean { return this.#activeRequests === 0 }
+
+  beginReload(): (() => void) | undefined {
+    const shared = coordinator()
+    if (this.#closed || shared.updating || shared.current !== this || this.#activeRequests > 0) return undefined
+    shared.updating = true
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      shared.updating = false
+      notifyUpdateWaiters(shared)
+    }
+  }
+
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const shared = coordinator()
+    while (shared.updating) await this.#waitForUpdate(options.signal)
+    const current = shared.current
+    if (current === undefined) throw new Error('dsh-agy: adapter is closed')
+    if (current !== this) {
+      yield* current.stream(options)
+      return
+    }
+    if (this.#closed) throw new Error('dsh-agy: adapter is closed')
+    this.#activeRequests += 1
+    try {
+      yield* this.#runStream(options)
+    } finally {
+      this.#activeRequests -= 1
+    }
+  }
+
+  #waitForUpdate(signal: AbortSignal | undefined): Promise<void> {
+    const shared = coordinator()
+    return new Promise((resolve, reject) => {
+      const cleanup = (resolved: boolean, error?: Error) => {
+        shared.waiters.delete(waiter)
+        if (signal !== undefined && waiter.abort !== undefined) signal.removeEventListener('abort', waiter.abort)
+        if (resolved) resolve()
+        else reject(error)
+      }
+      const waiter: UpdateWaiter = {
+        resolve: () => cleanup(true),
+        reject: error => cleanup(false, error),
+        ...(signal === undefined ? {} : { signal }),
+      }
+      if (signal !== undefined) {
+        waiter.abort = () => cleanup(false, signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+        if (signal.aborted) {
+          waiter.abort()
+          return
+        }
+        signal.addEventListener('abort', waiter.abort, { once: true })
+      }
+      shared.waiters.add(waiter)
+    })
+  }
+
+  async *#runStream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const backend = backendFor(options.provider)
     if (backend === undefined) throw new Error(`dsh-agy: unsupported provider ${options.provider}`)
     const agent = this.#ctx.agents.currentInitiator() ?? (options.sessionId === undefined ? undefined : this.#ctx.agents.get(options.sessionId))
@@ -351,6 +443,9 @@ export class CodeAgentsAdapter extends LlmAdapter {
   }
 
   async close(): Promise<void> {
+    this.#closed = true
+    const shared = coordinator()
+    if (shared.current === this) shared.current = undefined
     for (const state of this.#agents.values()) await state.session.close().catch(() => undefined)
     this.#agents.clear()
   }
