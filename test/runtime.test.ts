@@ -2,6 +2,47 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { collect, createAdapterHarness, options, sentMessages } from './helpers.ts'
 
+test('runtime reports an active request until the stream is closed', async t => {
+  const { adapter } = createAdapterHarness('prompt')
+  t.after(async () => { await adapter.close() })
+
+  assert.equal(adapter.isIdle(), true)
+  const stream = adapter.stream(options('active'))
+  assert.equal(adapter.isIdle(), true)
+  const first = await stream.next()
+  assert.equal(first.done, false)
+  assert.equal(adapter.isIdle(), false)
+  assert.equal(adapter.beginReload(), undefined)
+  await stream.return(undefined)
+  assert.equal(adapter.isIdle(), true)
+
+  const release = adapter.beginReload()
+  assert.ok(release)
+  assert.equal(adapter.beginReload(), undefined)
+  const queued = collect(adapter.stream(options('queued')))
+  release()
+  await queued
+  await collect(adapter.stream(options('resumed')))
+})
+
+test('runtime hands requests queued during an update to the replacement adapter', async t => {
+  const first = createAdapterHarness('prompt')
+  const release = first.adapter.beginReload()
+  assert.ok(release)
+  const queued = collect(first.adapter.stream(options('queued before upgrade')))
+  const second = createAdapterHarness('prompt')
+  t.after(async () => {
+    await second.adapter.close()
+    await first.adapter.close()
+  })
+
+  release()
+  const chunks = await queued
+  assert.equal(first.fake.spawns.length, 0)
+  assert.equal(second.fake.spawns.length, 1)
+  assert.equal(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'prompt:queued before upgrade')
+})
+
 test('runtime parses single-tab model rows', async t => {
   const { adapter } = createAdapterHarness('models-tab')
   t.after(async () => { await adapter.close() })
