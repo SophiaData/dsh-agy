@@ -14,7 +14,10 @@ export function createFakeRuntime(scenario = 'prompt') {
     handle: {
       stdin: NodeJS.WritableStream
       stdout: NodeJS.ReadableStream
-      collected: { stderr: { readFrom(offset: number): { text: string; nextOffset: number; lossy: boolean } } }
+      collected: {
+        stdout: { readFrom(offset: number): { text: string; nextOffset: number; lossy: boolean } }
+        stderr: { readFrom(offset: number): { text: string; nextOffset: number; lossy: boolean } }
+      }
       done: Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>
       terminate(): void
       waitForExit(): Promise<boolean>
@@ -35,7 +38,9 @@ export function createFakeRuntime(scenario = 'prompt') {
         return (originalWrite as (...args: unknown[]) => boolean)(chunk, ...rest)
       }) as typeof child.stdin.write
 
+      let stdout = ''
       let stderr = ''
+      child.stdout.on('data', chunk => { stdout += String(chunk) })
       child.stderr.on('data', chunk => { stderr += String(chunk) })
       let exited = false
       const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(resolve => {
@@ -52,6 +57,13 @@ export function createFakeRuntime(scenario = 'prompt') {
         stdin: child.stdin,
         stdout: child.stdout,
         collected: {
+          stdout: {
+            readFrom(offset: number) {
+              const bytes = Buffer.from(stdout)
+              const retained = bytes.subarray(offset)
+              return { text: retained.toString('utf8'), nextOffset: bytes.length, lossy: offset > 0 && retained.length < bytes.length }
+            },
+          },
           stderr: {
             readFrom(offset: number) {
               const bytes = Buffer.from(stderr)

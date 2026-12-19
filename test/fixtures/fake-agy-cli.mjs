@@ -2,6 +2,16 @@ import readline from 'node:readline'
 
 const scenario = process.env.DSH_AGY_FAKE_SCENARIO ?? 'prompt'
 const input = readline.createInterface({ input: process.stdin })
+const modelsOutput = scenario === 'models-tab'
+  ? 'gemini-helium-xhigh\tGemini Helium (XHigh)\n'
+  : scenario === 'models-spaces'
+    ? 'gemini-4-hydrogen-xhigh  Gemini Hydrogen (XHigh)\n'
+    : undefined
+
+if (modelsOutput !== undefined) {
+  await new Promise(resolve => process.stdout.write(modelsOutput, () => resolve()))
+  process.exit(0)
+}
 
 function send(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`)
