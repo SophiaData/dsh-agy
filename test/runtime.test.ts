@@ -2,6 +2,48 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { collect, createAdapterHarness, options, sentMessages } from './helpers.ts'
 
+test('runtime parses single-tab model rows', async t => {
+  const { adapter } = createAdapterHarness('models-tab')
+  t.after(async () => { await adapter.close() })
+
+  const models = await adapter.listModels('dsh-agy')
+  const model = models.find(entry => entry.id === 'gemini-helium-xhigh')
+  assert.equal(model?.id, 'gemini-helium-xhigh')
+  assert.equal(model?.name, 'Gemini Helium (XHigh)')
+  assert.ok(models.every(entry => !entry.id.includes('\t')))
+
+  const resolved = await adapter.resolveModel('dsh-agy', 'gemini-helium-xhigh\tGemini Helium (XHigh)')
+  assert.equal(resolved.id, 'gemini-helium-xhigh')
+  assert.equal(resolved.name, 'Gemini Helium (XHigh)')
+})
+
+test('runtime parses multi-space model rows', async t => {
+  const { adapter } = createAdapterHarness('models-spaces')
+  t.after(async () => { await adapter.close() })
+
+  const models = await adapter.listModels('dsh-agy')
+  const model = models.find(entry => entry.id === 'gemini-4-hydrogen-xhigh')
+  assert.equal(model?.id, 'gemini-4-hydrogen-xhigh')
+  assert.equal(model?.name, 'Gemini Hydrogen (XHigh)')
+  assert.ok(models.every(entry => !entry.id.includes('\t')))
+})
+
+test('runtime normalizes legacy tabbed model ids before launching agy', async t => {
+  const { adapter, fake } = createAdapterHarness('prompt')
+  t.after(async () => { await adapter.close() })
+
+  const legacyModel = 'gemini-helium-xhigh\tGemini Helium (XHigh)'
+  await collect(adapter.stream(options('first', { model: legacyModel })))
+  await collect(adapter.stream(options('second', { model: 'gemini-helium-xhigh' })))
+
+  assert.equal(fake.spawns.length, 1)
+  const argv = fake.spawns[0]!.options.argv
+  const modelFlag = argv.indexOf('--model')
+  assert.notEqual(modelFlag, -1)
+  assert.equal(argv[modelFlag + 1], 'gemini-helium-xhigh')
+  assert.equal(argv.includes(legacyModel), false)
+})
+
 test('runtime ignores injected reminders and forwards the latest real user prompt', async t => {
   const { adapter, fake } = createAdapterHarness('prompt')
   t.after(async () => { await adapter.close() })

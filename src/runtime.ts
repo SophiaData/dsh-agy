@@ -56,10 +56,14 @@ function tokenUsage(value: unknown): TokenUsage | undefined {
 }
 
 const AGY_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+function normalizeModel(model: string): string {
+  return model.split('\t')[0]?.trim() || 'default'
+}
 function runtimeArgs(_backend: Backend, model: string, effort: string | undefined): string[] {
+  const normalizedModel = normalizeModel(model)
   return [
     '--input-format', 'stream-json', '--output-format', 'stream-json',
-    ...(model !== 'default' ? ['--model', model] : []),
+    ...(normalizedModel !== 'default' ? ['--model', normalizedModel] : []),
     ...(effort !== undefined && AGY_EFFORTS.includes(effort as typeof AGY_EFFORTS[number]) ? ['--effort', effort] : []),
   ]
 }
@@ -290,7 +294,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
   async #loadModels(provider: string, executable: string): Promise<readonly LlmModelInfo[]> {
     const result = await runProbe(this.#ctx.subprocess, [executable, 'models'], this.#cwdForProbe())
     return result.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
-      const [rawId, ...name] = line.split(/\s{2,}/)
+      const [rawId, ...name] = line.split(/\t+|\s{2,}/)
       const id = rawId?.trim()
       if (!id) return []
       return [{ provider, id, name: name.join('  ').trim() || id, inputModalities: ['text'] as const, reasoning: { efforts: AGY_EFFORTS.map(effort => ({ id: effort, name: effort })) } } as LlmModelInfo]
@@ -299,10 +303,11 @@ export class CodeAgentsAdapter extends LlmAdapter {
 
   #cwdForProbe(): string { return process.cwd() }
   async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    const normalizedModel = normalizeModel(model)
     const entries = await this.listModels(provider)
-    const selected = entries.find(entry => entry.id === model) ?? entries[0]
-    if (selected === undefined) return { provider, id: model || 'default', name: this.providerInfo(provider).name, inputModalities: ['text'] }
-    return model === 'default' ? { ...selected, id: 'default' } as LlmResolvedModelInfo : selected as LlmResolvedModelInfo
+    const selected = entries.find(entry => entry.id === normalizedModel) ?? entries[0]
+    if (selected === undefined) return { provider, id: normalizedModel, name: this.providerInfo(provider).name, inputModalities: ['text'] }
+    return normalizedModel === 'default' ? { ...selected, id: 'default' } as LlmResolvedModelInfo : selected as LlmResolvedModelInfo
   }
   async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {
     return { model: await this.resolveModel(provider, model), stream: options => this.stream(options) }
@@ -316,7 +321,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const cwd = this.#cwd(agent)
     const key = String(agent.id)
     let state = this.#agents.get(key)
-    const model = options.model || 'default'
+    const model = normalizeModel(options.model || 'default')
     const effort = options.reasoningEffort
     if (state === undefined || state.backend !== backend || state.cwd !== cwd || state.model !== model || state.effort !== effort) {
       if (state !== undefined) await state.session.close().catch(() => undefined)
@@ -335,7 +340,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const previous = state.queue
     state.queue = new Promise(resolve => { release = resolve })
     await previous
-    try { yield* session.prompt(newestPrompt(options.messages), options.signal, options.model, options.reasoningEffort) } finally { release() }
+    try { yield* session.prompt(newestPrompt(options.messages), options.signal, model, options.reasoningEffort) } finally { release() }
   }
 
   async disposeAgent(agentId: string): Promise<void> {
