@@ -49,7 +49,9 @@ export interface AutoUpdateOptions {
 function asPluginManager(value: unknown): PluginManager | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const candidate = value as Record<string, unknown>
-  return typeof candidate.listVersions === 'function' && typeof candidate.updateBundle === 'function'
+  return typeof candidate.listBundles === 'function'
+    && typeof candidate.listVersions === 'function'
+    && typeof candidate.updateBundle === 'function'
     ? value as PluginManager
     : undefined
 }
@@ -68,13 +70,13 @@ interface Semver {
 }
 
 function parseVersion(value: string): Semver | undefined {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(value)
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value)
   if (match === null) return undefined
   return {
     major: Number(match[1]),
     minor: Number(match[2]),
     patch: Number(match[3]),
-    prerelease: value.includes('-', value.indexOf('.') + 1),
+    prerelease: match[4] !== undefined,
   }
 }
 
@@ -116,6 +118,9 @@ export function startAutoUpdate(options: AutoUpdateOptions): () => void {
     const delay = retry?.version === version ? Math.min(maxRetryMs, retry.delay * 2) : retryMs
     retry = { version, at: Date.now() + delay, delay }
   }
+  const deferDiscovery = (delay: number): void => {
+    nextDiscoveryAt = Math.max(nextDiscoveryAt, Date.now() + delay)
+  }
 
   const check = async (): Promise<void> => {
     if (stopped || running) return
@@ -125,9 +130,12 @@ export function startAutoUpdate(options: AutoUpdateOptions): () => void {
     running = true
     let releaseOuter: (() => void) | undefined
     let attemptedVersion: string | undefined
+    let discovering = false
     try {
       const now = Date.now()
       if (now >= nextDiscoveryAt) {
+        discovering = true
+        discovered = undefined
         const bundles = await manager.listBundles({ names: [options.packageName] })
         if (stopped) return
         const bundle = Array.isArray(bundles)
@@ -141,13 +149,17 @@ export function startAutoUpdate(options: AutoUpdateOptions): () => void {
         activeLookup = new AbortController()
         const listed = await manager.listVersions(options.packageName, {}, activeLookup.signal)
         if (stopped) return
-        if (listed.status !== 'listed' || typeof listed.installed !== 'string' || !Array.isArray(listed.versions)) return
+        if (listed.status !== 'listed' || typeof listed.installed !== 'string' || !Array.isArray(listed.versions)) {
+          deferDiscovery(retryMs)
+          return
+        }
         discovered = {
           installed: listed.installed,
           versions: listed.versions as PluginVersion[],
           ...(typeof listed.registry === 'string' ? { registry: listed.registry } : {}),
         }
         nextDiscoveryAt = now + listIntervalMs
+        discovering = false
       }
       if (discovered === undefined) return
       const candidate = selectUpdateVersion(discovered.installed, discovered.versions)
@@ -175,10 +187,12 @@ export function startAutoUpdate(options: AutoUpdateOptions): () => void {
     } catch (error) {
       if (stopped) return
       const message = error instanceof Error ? error.message : String(error)
-      if (attemptedVersion !== undefined) scheduleRetry(attemptedVersion)
+      if (discovering) deferDiscovery(retryMs)
+      else if (attemptedVersion !== undefined) scheduleRetry(attemptedVersion)
       options.logger?.warn?.(`dsh-agy: automatic update failed: ${message}`)
     } finally {
       activeLookup = undefined
+      discovering = false
       running = false
       releaseOuter?.()
     }

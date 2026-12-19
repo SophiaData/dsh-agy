@@ -100,6 +100,13 @@ test('version selection ignores prereleases, incompatible versions and downgrade
   assert.equal(selectUpdateVersion('0.2.1', [{ version: '1.0.0-beta.1' }]), undefined)
 })
 
+test('version selection accepts build metadata and ignores prerelease versions', () => {
+  assert.equal(selectUpdateVersion('0.2.1', [
+    { version: '0.2.2-rc.1' },
+    { version: '0.2.2+build-1' },
+  ]), '0.2.2+build-1')
+})
+
 test('automatic update requires a compatible profile HMR service', async t => {
   let lookups = 0
   const stop = startAutoUpdate({
@@ -118,6 +125,66 @@ test('automatic update requires a compatible profile HMR service', async t => {
 
   await new Promise(resolve => setTimeout(resolve, 50))
   assert.equal(lookups, 0)
+})
+
+test('automatic update silently skips a plugin manager without listBundles', async t => {
+  let lookups = 0
+  let installs = 0
+  const stop = startAutoUpdate({
+    packageName: '@sophiadata-ai/dsh-agy',
+    initialDelayMs: 0,
+    intervalMs: 10,
+    getHmr: () => hmr,
+    getPluginManager: () => ({
+      async listVersions() {
+        lookups += 1
+        return { status: 'listed', installed: '0.2.1', versions: [{ version: '0.2.3' }] }
+      },
+      async updateBundle() {
+        installs += 1
+        return { result: { application: 'applied' } }
+      },
+    }),
+    beginUpdate: () => () => {},
+  })
+  t.after(stop)
+
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(lookups, 0)
+  assert.equal(installs, 0)
+})
+
+test('automatic update backs off after a failed or unlisted version discovery', async () => {
+  const verify = async (listVersions: () => Promise<unknown>): Promise<void> => {
+    let lookups = 0
+    const stop = startAutoUpdate({
+      packageName: '@sophiadata-ai/dsh-agy',
+      initialDelayMs: 0,
+      intervalMs: 10,
+      retryMs: 500,
+      listIntervalMs: 5_000,
+      getHmr: () => hmr,
+      getPluginManager: () => ({
+        async listBundles() { return [{ name: '@sophiadata-ai/dsh-agy', update: 'registry' }] },
+        async listVersions() {
+          lookups += 1
+          return listVersions()
+        },
+        async updateBundle() { return { result: { application: 'applied' } } },
+      }),
+      beginUpdate: () => () => {},
+    })
+    try {
+      await waitFor(() => lookups === 1)
+      await new Promise(resolve => setTimeout(resolve, 80))
+      assert.equal(lookups, 1)
+    } finally {
+      stop()
+    }
+  }
+
+  await verify(async () => ({ status: 'refused' }))
+  await verify(async () => { throw new Error('registry unavailable') })
 })
 
 test('automatic update does not start after it is stopped during version lookup', async t => {
